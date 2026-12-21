@@ -16,6 +16,7 @@ Required environment variables:
     TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID
 """
 
+from decimal import Decimal, ROUND_UP
 import json
 import os
 import sys
@@ -27,14 +28,12 @@ from intraday_data_loader import fetch_all_intraday, HL_SYMBOL_MAP
 from aggressive_strategy import generate_aggressive_signals, classify_aggressive_signal
 from hyperliquid_executor import (
     ASSETS,
-    entry_size,
     execution_summary,
     get_client,
     get_account_equity,
     get_open_positions,
     get_mid_price,
     get_size_decimals,
-    round_size,
     _parse_response,
     _send_email,
     _send_telegram,
@@ -43,8 +42,45 @@ from backtester import get_asset_profile
 
 
 STATE_FILENAME = "aggressive_state.json"
-POSITION_SIZE_PCT = 0.015  # 1.5% per trade — higher than standard intraday
-PYRAMID_SIZE_PCT = 0.005   # 0.5% extra per pyramid add (max 2 adds)
+ORDER_USD = Decimal("25")
+COIN_LIMIT = Decimal("100")
+
+
+def entry_plan(info, exchange, trade, capital, max_positions):
+    """Size by dollar exposure, never by leverage. Only called for new risk."""
+    leverage = int(os.environ.get("AGGRESSIVE_LEVERAGE", "3"))
+    if not 3 <= leverage <= 10:
+        raise ValueError("Aggressive leverage must be an integer from 3 to 10")
+    coin = trade["hl_coin"]
+    address = exchange.account_address
+    positions = get_open_positions(info, address)
+    position = positions.get(coin)
+    adding = trade["action"].startswith("pyramid_")
+    if adding:
+        if not position or (position["size"] > 0) != (trade["side"] == "long"):
+            raise ValueError("Position changed before add")
+        if not position["unrealized_pnl"] > 0:
+            raise ValueError("No additions to losing or flat positions")
+    elif position or len(positions) >= max_positions:
+        raise ValueError("Position exists or no free slot")
+    if any(order["coin"] == coin for order in info.open_orders(address)):
+        raise ValueError("Pending order on coin")
+    mid = Decimal(str(get_mid_price(info, coin)))
+    digits = get_size_decimals(info, coin)
+    if not mid.is_finite() or mid <= 0 or not 0 <= digits <= 8:
+        raise ValueError("Invalid price or precision")
+    qty = (ORDER_USD / mid).quantize(Decimal(1).scaleb(-digits), rounding=ROUND_UP)
+    held = abs(Decimal(str(position["size"]))) if position else Decimal(0)
+    # Reserve a buffer for price movement, including on existing exposure.
+    if (held + qty) * mid * Decimal("1.05") > COIN_LIMIT:
+        raise ValueError("Would exceed per-coin exposure cap")
+    budget = Decimal(str(capital))
+    available = Decimal(str(info.user_state(address)["withdrawable"]))
+    if not all(v.is_finite() and v > 0 for v in (budget, available)):
+        raise ValueError("Invalid margin or capital")
+    if qty * mid * Decimal("1.06") / leverage > min(budget, available):
+        raise ValueError("Insufficient available margin or configured capital")
+    return float(qty), leverage
 
 
 # ── State persistence (separate Gist) ───────────────────────────────────────
@@ -167,7 +203,7 @@ def decide_trades(signals: dict, open_positions: dict, max_positions: int,
         is_short = pos["size"] < 0
 
         action = info["action"]
-        if (action == "sell_exit" and is_long) or \
+        if action == "flat" or (action == "sell_exit" and is_long) or \
            (action == "cover_short" and is_short) or \
            (action == "buy" and is_short) or \
            (action == "enter_short" and is_long):
@@ -186,7 +222,7 @@ def decide_trades(signals: dict, open_positions: dict, max_positions: int,
         hl_coin = HL_SYMBOL_MAP[ticker]
         if hl_coin not in remaining:
             continue
-        if not info.get("pyramid_added"):
+        if not info.get("pyramid_added") or (remaining[hl_coin]["size"] > 0) != (info["signal"] == 1):
             continue
         # Limit pyramid count
         current_pyramid = pyramid_state.get(hl_coin, 0)
@@ -231,14 +267,14 @@ def decide_trades(signals: dict, open_positions: dict, max_positions: int,
     return trades
 
 
-def execute_trade(info, exchange, trade: dict, capital: float, leverage: float) -> dict:
+def execute_trade(info, exchange, trade: dict, capital: float, max_positions: int) -> dict:
     coin = trade["hl_coin"]
     if trade["action"] == "close":
         resp = exchange.market_close(coin)
         return _parse_response(trade, resp, info, coin)
 
     try:
-        size = entry_size(info, exchange, coin, capital, leverage, PYRAMID_SIZE_PCT if trade["action"].startswith("pyramid_") else POSITION_SIZE_PCT)
+        size, leverage = entry_plan(info, exchange, trade, capital, max_positions)
     except (ValueError, KeyError, TypeError, ArithmeticError) as e:
         return {**trade, "status": "skipped", "reason": str(e)}
 
@@ -251,14 +287,14 @@ def execute_trade(info, exchange, trade: dict, capital: float, leverage: float) 
         return {**trade, "status": "error", "error": f"Leverage update failed: {e}"}
 
     is_buy = trade["action"] in ("open_long", "pyramid_long")
-    resp = exchange.market_open(coin, is_buy, size)
+    resp = exchange.market_open(coin, is_buy, size, slippage=0.01)
     return _parse_response(trade, resp, info, coin)
 
 
 # ── Guardrails ──────────────────────────────────────────────────────────────
 
 def kill_switch_off() -> bool:
-    return os.environ.get("AGGRESSIVE_KILL_SWITCH", "ON").upper() == "OFF"
+    return os.environ.get("AGGRESSIVE_KILL_SWITCH", "").strip().upper() != "ON"
 
 
 def check_daily_drawdown(state: dict, equity: float, threshold: float) -> tuple[bool, dict]:
@@ -280,7 +316,7 @@ def check_daily_drawdown(state: dict, equity: float, threshold: float) -> tuple[
 # ── Main ────────────────────────────────────────────────────────────────────
 
 def main():
-    print(f"Aggressive executor started at {dt.datetime.now(dt.UTC).isoformat()}")
+    print(f"Aggressive executor started at {dt.datetime.now(dt.timezone.utc).isoformat()}")
 
     if kill_switch_off():
         print("Aggressive KILL_SWITCH is OFF — halting")
@@ -311,20 +347,15 @@ def main():
         return
     equity = get_account_equity(info, address)
     threshold = float(os.environ.get("AGGRESSIVE_DD_PCT", "3"))
+    previous_halt = state.get("halted_today")
     halted, state_update = check_daily_drawdown(state, equity, threshold)
     state.update(state_update)
 
-    if halted:
-        msg = f"Aggressive halted: {state_update.get('halt_reason')}"
-        print(msg)
-        _send_email([], msg)
-        save_state(state)
-        sys.exit(0)
-
     today = dt.date.today().isoformat()
-    if state.get("halted_today") == today:
-        print(f"Already halted today: {state.get('halt_reason')}")
-        sys.exit(0)
+    exits_only = halted or state.get("halted_today") == today
+    if exits_only:
+        print("Daily halt: exits only; no entries or additions")
+        save_state(state)
 
     signals = compute_aggressive_signals()
     open_positions = get_open_positions(info, address)
@@ -351,14 +382,13 @@ def main():
     pyramid_state = state.get("pyramid_state", {})
 
     trades = decide_trades(signals, managed_positions, max_positions, pyramid_state)
+    if exits_only:
+        trades = [trade for trade in trades if trade["action"] == "close"]
     print(f"Decided on {len(trades)} aggressive trade(s) (own {len(owned_coins)} position(s))")
 
     results = []
     for trade in trades:
-        # Aggressive leverage: 4x for large cap (capped at 3x by HL), 1.5x for mid cap
-        profile = get_asset_profile(trade["ticker"])
-        leverage = min(4.0, profile["max_bull_leverage"] * 1.33)  # bumped from standard
-        result = execute_trade(info, exchange, trade, capital, leverage)
+        result = execute_trade(info, exchange, trade, capital, max_positions)
         results.append(result)
         print(f"  {result['ticker']} {result['action']}: {result.get('status')}")
 
@@ -376,12 +406,12 @@ def main():
     history = state.get("history", [])
     for r in results:
         history.append({
-            "timestamp": dt.datetime.now(dt.UTC).isoformat(),
+            "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
             **{k: v for k, v in r.items() if k != "raw"},
         })
     state["history"] = history[-500:]
     state["last_equity"] = equity
-    state["last_run"] = dt.datetime.now(dt.UTC).isoformat()
+    state["last_run"] = dt.datetime.now(dt.timezone.utc).isoformat()
     state["owned_coins"] = sorted(owned_coins)
     state["pyramid_state"] = pyramid_state
     latest = get_open_positions(info, address)
@@ -390,6 +420,11 @@ def main():
     save_state(state)
 
     summary = execution_summary(results, equity)
+    if halted and previous_halt != today:
+        try:
+            _send_email([], "Aggressive exits only: " + state["halt_reason"])
+        except Exception:
+            print("Daily halt email delivery failed")
     if results:
         _send_email(results, summary)
         _send_telegram(results, summary)
@@ -403,4 +438,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
