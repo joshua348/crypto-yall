@@ -39,6 +39,7 @@ from hyperliquid_executor import (
     _send_telegram,
 )
 from backtester import get_asset_profile
+from liquidate_filter import check_entry, regime_from_candles, MAX_PRICE_DRIFT
 
 
 STATE_FILENAME = "aggressive_state.json"
@@ -150,10 +151,17 @@ def adopt_open_positions(state, positions, adoption_id):
 
 # ── Signal computation ─────────────────────────────────────────────────────
 
+def signal_mode() -> str:
+    # Empty variable keeps the legacy oscillator. Invalid values cannot add risk.
+    return os.environ.get("AGGRESSIVE_SIGNAL_MODE", "").strip().lower() or "oscillator"
+
+
 def compute_aggressive_signals() -> dict:
     """Fetch 30-min candles and compute aggressive signals per asset."""
     all_data = fetch_all_intraday(list(ASSETS.keys()), interval="30m", lookback_hours=1000)
     current = {}
+    mode = signal_mode()
+    now = dt.datetime.now(dt.timezone.utc)
 
     for ticker in ASSETS:
         try:
@@ -180,6 +188,9 @@ def compute_aggressive_signals() -> dict:
                 "pyramid": pyramid,
                 "pyramid_added": pyramid > prev_pyramid,  # fresh pyramid this bar
             }
+            if mode == "liquidity_filter":
+                # Baseline exit signals remain untouched.
+                current[ticker]["liquidity_regime"] = regime_from_candles(df, now)
         except Exception as e:
             print(f"Error on {ticker}: {e}")
 
@@ -387,13 +398,48 @@ def main():
     print(f"Decided on {len(trades)} aggressive trade(s) (own {len(owned_coins)} position(s))")
 
     results = []
+    mode = signal_mode()
+    liquidity_decisions = []
+    filled_sweeps = state.get("liquidity_filled_sweeps", {})
+    if not isinstance(filled_sweeps, dict):
+        filled_sweeps = {}
     for trade in trades:
+        # decide_trades returns closes first. Do not fetch vendor data for exits;
+        # outages, limits and malformed responses must not block protective exits.
+        if trade["action"] != "close" and mode != "oscillator":
+            if mode != "liquidity_filter":
+                allowed, why, evidence = False, "unknown AGGRESSIVE_SIGNAL_MODE", {}
+            else:
+                try:
+                    regime = signals.get(trade["ticker"], {}).get("liquidity_regime", "unknown")
+                    allowed, why, evidence = check_entry(trade["hl_coin"], trade["side"], regime)
+                    if allowed:
+                        sweep_key = f"{trade['hl_coin']}:{trade['side']}"
+                        sweep_time = evidence.get("sweep_time")
+                        if not isinstance(sweep_time, str) or filled_sweeps.get(sweep_key) == sweep_time:
+                            allowed, why = False, "missing or already-filled sweep"
+                    if allowed:
+                        mid = float(get_mid_price(info, trade["hl_coin"]))
+                        provider_mid = float(evidence["snapshot_price"])
+                        if not (mid > 0 and provider_mid > 0 and abs(mid / provider_mid - 1) <= MAX_PRICE_DRIFT):
+                            allowed, why = False, "exchange price differs from data snapshot"
+                except Exception:
+                    # This is intentionally limited to new-exposure filtering.
+                    # No exception text (which might include auth details).
+                    allowed, why, evidence = False, "liquidity gate unavailable", {}
+            liquidity_decisions.append({"coin": trade["hl_coin"], "action": trade["action"],
+                                        "allowed": allowed, "reason": why, **evidence})
+            print(f"  {trade['hl_coin']} {trade['action']} liquidity filter: {'PASS' if allowed else 'BLOCK'} ({why})")
+            if not allowed:
+                continue
         result = execute_trade(info, exchange, trade, capital, max_positions)
         results.append(result)
         print(f"  {result['ticker']} {result['action']}: {result.get('status')}")
 
         if result.get("status") == "filled":
             coin = result["hl_coin"]
+            if mode == "liquidity_filter" and trade["action"] != "close":
+                filled_sweeps[f"{trade['hl_coin']}:{trade['side']}"] = evidence["sweep_time"]
             if result["action"] == "close":
                 owned_coins.discard(coin)
                 pyramid_state.pop(coin, None)
@@ -417,6 +463,13 @@ def main():
     latest = get_open_positions(info, address)
     state["open_positions"] = {c: p for c, p in latest.items() if c in owned_coins}
     state["last_signals"] = signals
+    if mode != "oscillator":
+        state["last_liquidity_decisions"] = liquidity_decisions
+        state["liquidity_filled_sweeps"] = filled_sweeps
+        state["last_aggressive_signal_mode"] = mode
+    elif "last_aggressive_signal_mode" in state:
+        state["last_aggressive_signal_mode"] = mode
+        state.pop("last_liquidity_decisions", None)
     save_state(state)
 
     summary = execution_summary(results, equity)
