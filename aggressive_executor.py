@@ -40,6 +40,8 @@ from hyperliquid_executor import (
 )
 from backtester import get_asset_profile
 from liquidate_filter import check_entry, regime_from_candles, MAX_PRICE_DRIFT
+from astronomer_management import (plan_position, matches_position, next_action,
+                                  confirmed_partial, MIN_NOTIONAL_USD, TARGET_SLIPPAGE)
 
 
 STATE_FILENAME = "aggressive_state.json"
@@ -188,7 +190,7 @@ def compute_aggressive_signals() -> dict:
                 "pyramid": pyramid,
                 "pyramid_added": pyramid > prev_pyramid,  # fresh pyramid this bar
             }
-            if mode == "liquidity_filter":
+            if mode in {"liquidity_filter", "astronomer"}:
                 # Baseline exit signals remain untouched.
                 current[ticker]["liquidity_regime"] = regime_from_candles(df, now)
         except Exception as e:
@@ -324,6 +326,89 @@ def check_daily_drawdown(state: dict, equity: float, threshold: float) -> tuple[
     return False, update
 
 
+def management_trades(info, signals, managed_positions, plans, baseline_trades):
+    """Insert risk-reducing structural/partial exits before any new entries.
+    Only positions with matching, actual recorded fills are eligible. Existing
+    oscillator closes always take priority and never depend on Liquidate.fun.
+    """
+    closes = [t for t in baseline_trades if t["action"] == "close"]
+    already_closing = {t["hl_coin"] for t in closes}
+    reductions = []
+    reverse = {coin:ticker for ticker,coin in HL_SYMBOL_MAP.items()}
+    for coin,pos in managed_positions.items():
+        plan=plans.get(coin)
+        if not isinstance(plan,dict) or coin in already_closing or coin not in reverse:
+            continue
+        if not matches_position(plan,pos):
+            print(f"  {coin} Astronomer plan identity mismatch; baseline exits preserved")
+            continue
+        try:
+            decision=next_action(plan,pos,get_mid_price(info,coin))
+        except Exception:
+            print(f"  {coin} Astronomer management quote unavailable; baseline exits preserved")
+            continue
+        common={"ticker":reverse[coin],"hl_coin":coin,"side":plan["side"]}
+        if decision=="close":
+            closes.append({**common,"action":"close","reason":"Astronomer structural stop reference reached"})
+            already_closing.add(coin)
+        elif decision=="partial":
+            reductions.append({**common,"action":"partial","reason":"Astronomer first opposing liquidity target"})
+    # No pyramids in the Astronomer mode; don't reinterpret a partially closed
+    # runner as a fresh entry or reverse a position while its close is pending.
+    reduced={t["hl_coin"] for t in reductions}
+    opens=[t for t in baseline_trades if t["action"].startswith("open_") and
+           t["hl_coin"] not in already_closing and t["hl_coin"] not in reduced]
+    return closes+reductions+opens
+
+
+def execute_partial(info, exchange, trade, plan):
+    """Use an explicitly sided, reduce-only IOC with validated size/price.
+    Re-read position, orders and exchange price immediately before any reduction.
+    Calling this function is intentionally reserved for owner-enabled Astronomer mode.
+    """
+    coin=trade["hl_coin"]
+    try:
+        address=exchange.account_address
+        pos=get_open_positions(info,address).get(coin)
+        if not pos or not matches_position(plan,pos):
+            return {**trade,"status":"skipped","reason":"position changed before partial"}
+        if any(o["coin"]==coin for o in info.open_orders(address)):
+            return {**trade,"status":"skipped","reason":"pending order on coin"}
+        mid=Decimal(str(get_mid_price(info,coin)))
+        qty=Decimal(str(plan["partial_qty"]))
+        held=abs(Decimal(str(pos["size"])))
+        digits=get_size_decimals(info,coin)
+        if isinstance(digits,bool) or not isinstance(digits,int) or not 0<=digits<=6:
+            return {**trade,"status":"skipped","reason":"unsupported perp size precision"}
+        quantum=Decimal(1).scaleb(-digits)
+        if not mid.is_finite() or mid<=0 or not qty.is_finite() or not held.is_finite():
+            raise ValueError("invalid quantity or quote")
+        if not 0<qty<held or qty.quantize(quantum)!=qty:
+            return {**trade,"status":"skipped","reason":"unsafe partial quantity"}
+        conservative_px=mid*Decimal("0.99")
+        if qty*conservative_px<MIN_NOTIONAL_USD or (held-qty)*conservative_px<MIN_NOTIONAL_USD:
+            return {**trade,"status":"skipped","reason":"partial or remainder below modeled minimum"}
+        if next_action({**plan,"partial_status":"ready"},pos,float(mid))!="partial":
+            return {**trade,"status":"skipped","reason":"target no longer reached"}
+        # Match the official SDK perp-price convention (5 significant digits,
+        # no more than 6 - size decimals). Keep the side explicit so a racing
+        # reversal cannot turn the planned reduction into an opposite-side order.
+        is_buy=plan["side"]=="short"
+        limit=float(round(float(f"{float(mid)*(1+TARGET_SLIPPAGE if is_buy else 1-TARGET_SLIPPAGE):.5g}"),6-digits))
+        if limit<=0:
+            return {**trade,"status":"skipped","reason":"invalid IOC price"}
+    except (ValueError,KeyError,TypeError,ArithmeticError,AttributeError):
+        return {**trade,"status":"skipped","reason":"partial preflight failed"}
+    except Exception:
+        return {**trade,"status":"skipped","reason":"partial preflight unavailable"}
+    try:
+        resp=exchange.order(coin,is_buy,float(qty),limit,{"limit":{"tif":"Ioc"}},reduce_only=True)
+    except Exception:
+        # A transport failure may have happened AFTER execution. Never retry it.
+        return {**trade,"status":"unknown","reason":"partial submission not confirmed"}
+    return _parse_response(trade,resp,info,coin)
+
+
 # ── Main ────────────────────────────────────────────────────────────────────
 
 def main():
@@ -392,13 +477,19 @@ def main():
     # Per-coin pyramid state (persisted across runs)
     pyramid_state = state.get("pyramid_state", {})
 
+    mode = signal_mode()
+    plans = state.get("astronomer_plans", {})
+    if not isinstance(plans,dict):
+        plans={}
+    plans={coin:p for coin,p in plans.items() if coin in managed_positions and isinstance(p,dict)}
     trades = decide_trades(signals, managed_positions, max_positions, pyramid_state)
+    if mode == "astronomer":
+        trades=management_trades(info,signals,managed_positions,plans,trades)
     if exits_only:
-        trades = [trade for trade in trades if trade["action"] == "close"]
+        trades = [trade for trade in trades if trade["action"] in {"close","partial"}]
     print(f"Decided on {len(trades)} aggressive trade(s) (own {len(owned_coins)} position(s))")
 
     results = []
-    mode = signal_mode()
     liquidity_decisions = []
     filled_sweeps = state.get("liquidity_filled_sweeps", {})
     if not isinstance(filled_sweeps, dict):
@@ -406,13 +497,17 @@ def main():
     for trade in trades:
         # decide_trades returns closes first. Do not fetch vendor data for exits;
         # outages, limits and malformed responses must not block protective exits.
-        if trade["action"] != "close" and mode != "oscillator":
-            if mode != "liquidity_filter":
+        evidence={}
+        if trade["action"] not in {"close","partial"} and mode != "oscillator":
+            if mode not in {"liquidity_filter","astronomer"}:
                 allowed, why, evidence = False, "unknown AGGRESSIVE_SIGNAL_MODE", {}
             else:
                 try:
                     regime = signals.get(trade["ticker"], {}).get("liquidity_regime", "unknown")
-                    allowed, why, evidence = check_entry(trade["hl_coin"], trade["side"], regime)
+                    if mode=="astronomer":
+                        allowed, why, evidence = check_entry(trade["hl_coin"],trade["side"],regime,astronomer=True)
+                    else:
+                        allowed, why, evidence = check_entry(trade["hl_coin"], trade["side"], regime)
                     if allowed:
                         sweep_key = f"{trade['hl_coin']}:{trade['side']}"
                         sweep_time = evidence.get("sweep_time")
@@ -423,6 +518,11 @@ def main():
                         provider_mid = float(evidence["snapshot_price"])
                         if not (mid > 0 and provider_mid > 0 and abs(mid / provider_mid - 1) <= MAX_PRICE_DRIFT):
                             allowed, why = False, "exchange price differs from data snapshot"
+                        elif mode=="astronomer":
+                            # Validate structural risk and target before entry. Exact
+                            # fill and precision are recomputed only on confirmation.
+                            digits=get_size_decimals(info,trade["hl_coin"])
+                            plan_position(trade["side"],mid,float(ORDER_USD)/mid,evidence,digits)
                 except Exception:
                     # This is intentionally limited to new-exposure filtering.
                     # No exception text (which might include auth details).
@@ -432,22 +532,79 @@ def main():
             print(f"  {trade['hl_coin']} {trade['action']} liquidity filter: {'PASS' if allowed else 'BLOCK'} ({why})")
             if not allowed:
                 continue
-        result = execute_trade(info, exchange, trade, capital, max_positions)
+        if trade["action"]=="partial":
+            coin=trade["hl_coin"]
+            original_plan=plans.get(coin)
+            if mode!="astronomer" or not original_plan or original_plan.get("partial_status")!="ready":
+                continue
+            # Persist intent BEFORE calling exchange. A crash or ambiguous
+            # response cannot trigger another partial on the next run.
+            plans[coin]={**original_plan,"partial_status":"attempted"}
+            state["astronomer_plans"]=plans
+            state["owned_coins"]=sorted(owned_coins)
+            state["pyramid_state"]=pyramid_state
+            save_state(state)
+            result=execute_partial(info,exchange,trade,original_plan)
+            if result.get("status")=="skipped":
+                plans[coin]=original_plan  # preflight proves no submission
+            else:
+                plans[coin]=confirmed_partial(original_plan,result)
+            state["astronomer_plans"]=plans
+            save_state(state)
+        else:
+            result = execute_trade(info, exchange, trade, capital, max_positions)
         results.append(result)
         print(f"  {result['ticker']} {result['action']}: {result.get('status')}")
 
         if result.get("status") == "filled":
             coin = result["hl_coin"]
-            if mode == "liquidity_filter" and trade["action"] != "close":
+            if mode in {"liquidity_filter","astronomer"} and trade["action"] not in {"close","partial"}:
                 filled_sweeps[f"{trade['hl_coin']}:{trade['side']}"] = evidence["sweep_time"]
-            if result["action"] == "close":
-                owned_coins.discard(coin)
-                pyramid_state.pop(coin, None)
+            if result["action"] == "partial":
+                # Preserve position ownership and existing runner controls.
+                pass
+            elif result["action"] == "close":
+                if mode=="astronomer" and coin in plans:
+                    # IOC closes can partially fill. Only clear ownership once
+                    # the exchange confirms there is no remaining position.
+                    try:
+                        remaining=get_open_positions(info,address).get(coin)
+                    except Exception:
+                        remaining={"size":None}
+                    if remaining:
+                        plan=plans[coin]
+                        try:
+                            rem=float(remaining["size"])
+                            if rem!=0 and (rem>0)==(plan["side"]=="long") and abs(rem)<plan["expected_qty"]:
+                                plans[coin]={**plan,"expected_qty":abs(rem),"partial_status":"needs_review"}
+                        except (ValueError,TypeError,KeyError): pass
+                        print(f"  {coin} close fill left or may have left a remaining position")
+                    else:
+                        plans.pop(coin,None)
+                        owned_coins.discard(coin)
+                        pyramid_state.pop(coin,None)
+                else:
+                    owned_coins.discard(coin)
+                    pyramid_state.pop(coin, None)
             elif result["action"].startswith("pyramid_"):
                 pyramid_state[coin] = pyramid_state.get(coin, 0) + 1
             else:
                 owned_coins.add(coin)
                 pyramid_state[coin] = 0
+                if mode=="astronomer":
+                    try:
+                        plans[coin]=plan_position(trade["side"],result["fill_price"],result["fill_size"],
+                                                  evidence,get_size_decimals(info,coin))
+                        print(f"  {coin} Astronomer plan: stop reference {plans[coin]['stop_reference']:.8g}, target {plans[coin]['first_target']:.8g}, partial status {plans[coin]['partial_status']}")
+                    except (ValueError,KeyError,TypeError,ArithmeticError):
+                        print(f"  {coin} actual fill has no valid Astronomer plan; baseline exits preserved")
+            if mode=="astronomer":
+                # Keep ownership and plan durable after each confirmed fill.
+                state["owned_coins"]=sorted(owned_coins)
+                state["pyramid_state"]=pyramid_state
+                state["liquidity_filled_sweeps"]=filled_sweeps
+                state["astronomer_plans"]=plans
+                save_state(state)
 
     history = state.get("history", [])
     for r in results:
@@ -463,6 +620,8 @@ def main():
     latest = get_open_positions(info, address)
     state["open_positions"] = {c: p for c, p in latest.items() if c in owned_coins}
     state["last_signals"] = signals
+    if mode=="astronomer" or "astronomer_plans" in state:
+        state["astronomer_plans"]={c:p for c,p in plans.items() if c in latest and c in owned_coins}
     if mode != "oscillator":
         state["last_liquidity_decisions"] = liquidity_decisions
         state["liquidity_filled_sweeps"] = filled_sweeps
