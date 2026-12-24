@@ -140,6 +140,21 @@ class FilterTests(unittest.TestCase):
         self.assertEqual(lf.regime_from_candles(with_future,NOW),"up")
         self.assertEqual(lf.regime_from_candles(frame.drop(frame.index[-1]),NOW),"unknown")
 
+    def test_astronomer_requires_prior_crowding_and_logs_anatomy(self):
+        p=fixture()
+        c=MagicMock();c.observations.return_value=p
+        self.assertFalse(lf.check_entry("BTC","long","range",c,NOW,astronomer=True)[0])
+        for b in p[3]["buckets"]: b["funding_pct"]=.007
+        c.fetch.return_value={"meta":meta(END),"takers_bought":{"opening_longs_usd":500,"closing_shorts_usd":300},
+                              "takers_sold":{"opening_shorts_usd":200,"closing_longs_usd":100}}
+        passed,_,e=lf.check_entry("BTC","long","range",c,NOW,astronomer=True)
+        self.assertTrue(passed)
+        self.assertEqual(e["hl_new_longs_usd"],500)
+        self.assertEqual(e["pre_sweep_funding_pct"],.007)
+        c.fetch.assert_called_once_with("hl_anatomy","BTC",minutes=15,wallets="no",end=lf.iso(END))
+        c.fetch.return_value["meta"]["alerts"]=["stale"]
+        self.assertFalse(lf.check_entry("BTC","long","range",c,NOW,astronomer=True)[0])
+
     def test_client_temporal_query(self):
         client=lf.LiquidateClient(token="dummy")
         client.fetch=MagicMock(side_effect=[{}, {}, {}, {}])
