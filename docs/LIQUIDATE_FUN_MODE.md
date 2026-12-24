@@ -1,4 +1,4 @@
-# Aggressive / Liquidity Filter mode
+# Aggressive / Liquidity Filter and Astronomer modes
 
 This is an opt-in entry filter inspired by the public Astronomer liquidity and
 order-flow framework. It is an independent interpretation, not a clone of his
@@ -52,13 +52,15 @@ positions, or personal data. This is market data access only.
 The new repository Actions **variable** `AGGRESSIVE_SIGNAL_MODE` is:
 
 - missing / blank / `oscillator`: original Aggressive behavior, no vendor calls
-- `liquidity_filter`: the opt-in filter applies to new and add-on exposure
+- `liquidity_filter`: the initial filter applies to new and add-on exposure
+- `astronomer`: stricter crowding check plus structural invalidation and partial
+  profit-taking for **newly filled positions**, described below
 - anything else: new exposure blocked while exits continue
 
-This PR intentionally does not set a repository variable, dispatch a trading
-workflow, merge into the default branch, or enable live trading. The owner must
-review the configuration and personally choose whether/when to enable it on
-a permitted venue. Reverting the variable to `oscillator` disables the filter.
+The implementation deliberately does not set a mode variable, dispatch a
+trading workflow or enable live trading. The default remains unchanged even
+if the code is merged. The owner must personally choose whether/when to enable
+the mode on a permitted venue. Reverting the variable to `oscillator` disables the filter.
 Do not change other risk settings just to activate the mode.
 
 ## Supported assets and cadence
@@ -71,8 +73,9 @@ profiles still decide which coins can short.
 
 The workflow still checks every 30 minutes (:13 / :43 UTC). The data itself
 includes finer-grained observations; this is **not** a real-time trade trigger.
-With four calls per candidate, seven maximum candidate coins and 48 runs/day
-the conservative upper bound is 1,344 vendor calls/day, before other consumers
+With four base calls per candidate (five with the additional trade anatomy
+request for qualifying Astronomer entries), seven candidate coins and 48
+runs/day the conservative upper bound is 1,680 vendor calls/day, before other consumers
 of the personal key. Full coverage actually limits calls to five symbols, and
 missing candidates require no calls. No new always-on service was provisioned.
 
@@ -86,17 +89,69 @@ The filter only considers the candidates already prioritized by the original
 strategy; blocked candidates do not move lower-ranked candidates into spare
 slots on the same run.
 
-No automatic partial take-profit execution is included. Correct partial
-execution needs validated reduce-only quantities, confirmed fills, the actual
-initial protective stop and persistent per-position risk; the existing
-executor's close logic uses oscillator/ATR signals, not an independent live
-stop order. Do not assume the initial profit-taking formula makes trades
-risk-free. The opposing cluster in the log is not a promised or placed target.
+## Astronomer mode: crowding and position-specific trade management
+
+The default oscillator and the initial `liquidity_filter` stay separate.
+The additional owner-selected `astronomer` mode:
+
+1. Requires before-sweep evidence of growing price-adjusted OI (at least
+   0.1% during the available pre-sweep period) **or** funding paid by the side
+   that was subsequently liquidated. Neither is a signal by itself. The
+   forced-flow/reclaim and after-sweep OI-flush rules remain required.
+2. Records Hyperliquid-only decomposition of new longs, new shorts and traders
+   closing positions during the latest completed 15-minute flow window.
+   Single-venue anatomy is corroborating context, not an assertion about
+   all crypto venues. No personal wallet address is requested.
+3. Validates a structural invalidation reference and a favorable opposing
+   liquidity target before a new order is allowed. On a confirmed entry fill,
+   recalculates the plan from the **actual fill average price and quantity**.
+   Stop reference is slightly beyond the observed sweep's close or frozen
+   cluster edge (0.1% buffer); first target is the opposing intact cluster
+   recorded at entry. These are independently defined measurable rules, not
+   the author's undisclosed H12 stop model.
+4. Uses the public TP1 formula: at rR, gross partial fraction = 1 / (1+r).
+   At 1.5R it is 40%. For estimated cost adjustment, G = modeled net target
+   gain per unit and L = modeled stop loss per unit, p = L / (L+G), rounded
+   upward to contract precision. Initial modeling assumes 10 bps per fill,
+   1% target IOC slippage and 5% ordinary close slippage; actual fees,
+   funding, spreads, settlement and gaps can differ. If the estimated net
+   target is nonpositive or the partial and runner cannot each meet the
+   conservative $10 minimum-notional assumption, no partial is submitted.
+   Sizing remains the existing $25 entry; **the mode does not increase it**.
+5. At the scheduled check, a still-matching owned position at the first
+   target can be reduced by the calculated amount using an explicit
+   opposite-side reduce-only IOC. Before submitting, it rechecks the live
+   position, pending orders, precision, current exchange price and min
+   notional. It persists the intent before submission; missing/unconfirmed
+   responses are marked for review rather than retried. Only a confirmed fill
+   credits estimated realized gain; partial fills do not count as full TP.
+   The runner remains owned and ordinary oscillator exits remain in place.
+6. A matching managed position reaching the structural reference may be
+   closed by the original close path. Baseline oscillator closes take
+   precedence. Management decisions are processed before new entries and
+   don't require the vendor to be available. No pyramiding in Astronomer
+   mode; old/adopted/manual positions without a matching actual-entry plan
+   retain legacy exits. If a position changes outside the strategy, its
+   specialized plan stops managing it rather than guessing.
+7. Per-position plan, initial risk assumptions, target, partial status,
+   confirmed fill, estimated realized net and expected remainder are stored
+   in the existing private Aggressive state. For a planned close, ownership
+   remains until the exchange confirms that no position remains.
+
+**Important execution distinction:** the structural invalidation is a
+scheduled 30-minute price check, not a resting exchange-native stop order.
+A market gap or delayed run can produce substantially larger loss. The partial
+calculation estimates how much gross/net profit offsets modeled remaining
+risk; it cannot make the position risk-free. A partial is skipped when a
+small position cannot leave an executable runner; price targets may never be
+reached. The previously implemented liquidity_filter mode still logs targets
+without automatically reducing at them. Active trades are never run as part
+of code verification.
 
 ## Verification
 
 ```sh
-python -m unittest -v test_liquidate_filter test_aggressive_limits
+python -m unittest -v test_astronomer_management test_liquidate_filter test_aggressive_limits
 ```
 
 These are deterministic offline code tests using fabricated fixtures and fake
@@ -109,3 +164,5 @@ No live order, trading outcome or performance result has been tested.
 
 Official provider API documentation: https://liquidate.fun/data/access/
 and https://mcp.liquidate.fun/openapi.json.
+SDK reduce-only order semantics: https://github.com/hyperliquid-dex/hyperliquid-python-sdk/blob/master/hyperliquid/exchange.py
+Official order-type reference: https://hyperliquid.gitbook.io/hyperliquid-docs/trading/order-types.
