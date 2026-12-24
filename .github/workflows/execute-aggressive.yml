@@ -41,6 +41,9 @@ jobs:
           AGGRESSIVE_DD_PCT: ${{ vars.AGGRESSIVE_DD_PCT }}
           AGGRESSIVE_MAX_POSITIONS: ${{ vars.AGGRESSIVE_MAX_POSITIONS }}
           AGGRESSIVE_KILL_SWITCH: ${{ vars.AGGRESSIVE_KILL_SWITCH }}
+          # Unset/default leaves production oscillator unchanged.
+          AGGRESSIVE_SIGNAL_MODE: ${{ vars.AGGRESSIVE_SIGNAL_MODE }}
+          LIQUIDATE_FUN_API_KEY: ${{ secrets.LIQUIDATE_FUN_API_KEY }}
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
           AGGRESSIVE_GIST_ID: ${{ secrets.AGGRESSIVE_GIST_ID }}
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
