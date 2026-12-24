@@ -83,7 +83,7 @@ class LiquidateClient:
         self.opener = request.build_opener(NoRedirect())
 
     def fetch(self, endpoint, coin, **params):
-        if endpoint not in {"snapshot", "flow", "oi", "clusters", "health"}:
+        if endpoint not in {"snapshot", "flow", "oi", "clusters", "health", "hl_anatomy"}:
             raise Unavailable("unexpected endpoint")
         if not self.token:
             raise Unavailable("Liquidate.fun API key is missing")
@@ -139,7 +139,7 @@ def complete_flow(payload, start, end):
             for t in expected]
 
 
-def oi_flush(payload, sweep, end):
+def oi_context(payload, sweep, end):
     rows = []
     for b in payload.get("buckets", []):
         t = utc(b.get("t"))
@@ -163,7 +163,22 @@ def oi_flush(payload, sweep, end):
     q1 = sum(number(v, nonnegative=True) for v in vb.values()) / number(b.get("price"), positive=True)
     if q0 <= 0:
         raise Unavailable("zero prior OI")
-    return q1 / q0 - 1
+    before_funding = number(a.get("funding_pct")) if a.get("funding_pct") is not None else None
+    # Before-sweep positioning context, measured independently of the flush.
+    # Use the same venues and at least 10 minutes of history; absence is not zero.
+    build = None
+    old = [r for r in earlier if r[0] <= t0 - 2 * FIVE_MIN]
+    if old:
+        _, prev = old[-1]
+        vp = prev.get("by_venue")
+        if isinstance(vp, dict) and set(vp) == set(va):
+            prev_q = sum(number(v,nonnegative=True) for v in vp.values()) / number(prev.get("price"),positive=True)
+            if prev_q>0: build=q0/prev_q-1
+    return q1 / q0 - 1, build, before_funding
+
+
+def oi_flush(payload, sweep, end):
+    return oi_context(payload,sweep,end)[0]
 
 
 def cluster_info(value, side):
@@ -181,7 +196,7 @@ def cluster_info(value, side):
             "estimated_usd": number(value.get("site_label_usd"), positive=True)}
 
 
-def evaluate(coin, side, regime, observations, now):
+def evaluate(coin, side, regime, observations, now, require_crowding=False):
     """Pure decision on fixed inputs. Returns (allowed, concise evidence).
 
     Regime excludes countertrend entries; a range permits either direction.
@@ -239,14 +254,21 @@ def evaluate(coin, side, regime, observations, now):
             sign = 1 if side == "long" else -1
             if not recovered or any(sign*r["spot_net_usd"] <= 0 or sign*r["perp_net_usd"] <= 0 for _,r in tail):
                 continue
-            flush = oi_flush(oi, t, end)
+            flush, build, pre_funding = oi_context(oi, t, end)
             if flush > -MIN_OI_FLUSH:
                 continue
-            candidates.append((t, cluster, b[side_liq], flush))
+            # Astronomer mode asks for evidence of crowding *before* the sweep:
+            # growing OI OR funding paid by the side that was forced out.
+            # Funding is a positioning clue, not proof of a directional position.
+            if require_crowding and not ((build is not None and build>=0.001) or
+                     (pre_funding is not None and sign*pre_funding>0)):
+                continue
+            invalidation_price=min(lo,b["close"]) if side=="long" else max(hi,b["close"])
+            candidates.append((t, cluster, b[side_liq], flush, build, pre_funding, invalidation_price))
     if not candidates:
         return False, "no confirmed liquidation sweep, reclaim and OI flush", {}
     # Latest qualifying sweep; no signal extrapolation or double counting.
-    t, c, liquidated, flush = max(candidates,key=lambda v:v[0])
+    t, c, liquidated, flush, build, pre_funding, invalidation_price = max(candidates,key=lambda v:v[0])
     current_map = snapshot.get("liquidation_map")
     if not isinstance(current_map,dict): raise Unavailable("missing current liquidation map")
     target = cluster_info(current_map.get("cluster_above" if side=="long" else "cluster_below"),
@@ -254,8 +276,11 @@ def evaluate(coin, side, regime, observations, now):
     if target is None or (target["price"] <= price if side=="long" else target["price"] >= price):
         return False, "no intact opposing cluster beyond current price", {}
     evidence = {"regime": regime, "as_of": iso(now), "sweep_time": iso(t),
-                "sweep_level": c["price"], "sweep_reported_liq_usd": round(liquidated, 2),
+                "sweep_level": c["price"], "sweep_invalidation_price": invalidation_price,
+                "sweep_reported_liq_usd": round(liquidated, 2),
                 "sweep_cover": c["cover"], "adjusted_oi_change_pct": round(flush*100,4),
+                "pre_sweep_oi_build_pct": None if build is None else round(build*100,4),
+                "pre_sweep_funding_pct": pre_funding,
                 "snapshot_price": price, "opposing_cluster_price": target["price"],
                 "opposing_cluster_cover": target["cover"],
                 "funding_pct": number(snapshot.get("funding_pct")),
@@ -291,7 +316,7 @@ def regime_from_candles(df, now):
         return "unknown"
 
 
-def check_entry(coin, side, regime, client=None, now=None):
+def check_entry(coin, side, regime, client=None, now=None, astronomer=False):
     """Fail closed for new exposure only, with no credentials in error output."""
     if coin not in FULL_COVERAGE:
         return False, "no full Liquidate.fun coverage for this asset", {}
@@ -302,11 +327,24 @@ def check_entry(coin, side, regime, client=None, now=None):
     if (regime=="up" and side=="short") or (regime=="down" and side=="long"):
         return False, "countertrend to completed 4h regime", {}
     try:
-        observations = (client or LiquidateClient()).observations(coin,now)
+        client = client or LiquidateClient()
+        observations = client.observations(coin,now)
         evaluated_at = now if fixed_time else datetime.now(timezone.utc)
         if floor5(evaluated_at) != floor5(now):
             return False, "data collection crossed bucket boundary; retry next scheduled run", {}
-        return evaluate(coin,side,regime,observations,evaluated_at)
+        allowed, why, evidence = evaluate(coin,side,regime,observations,evaluated_at,require_crowding=astronomer)
+        if allowed and astronomer:
+            # HL tells us what was forced versus opened/closed. Single-venue
+            # context, not a substitute for cross-venue flow and never a wallet read.
+            end=floor5(evaluated_at)
+            anatomy=client.fetch("hl_anatomy",coin,minutes=15,wallets="no",end=iso(end))
+            stamp(anatomy,coin,end,timedelta(minutes=5))
+            bought=anatomy["takers_bought"];sold=anatomy["takers_sold"]
+            evidence.update({"hl_new_longs_usd":number(bought["opening_longs_usd"],nonnegative=True),
+                             "hl_closing_shorts_usd":number(bought["closing_shorts_usd"],nonnegative=True),
+                             "hl_new_shorts_usd":number(sold["opening_shorts_usd"],nonnegative=True),
+                             "hl_closing_longs_usd":number(sold["closing_longs_usd"],nonnegative=True)})
+        return allowed,why,evidence
     except Unavailable as exc:
         return False, str(exc), {}
     except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError, OverflowError):
